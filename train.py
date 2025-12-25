@@ -1,7 +1,4 @@
-"""Transformer 训练脚本"""
-
 import os
-import sys
 import json
 import time
 import math
@@ -14,229 +11,202 @@ import matplotlib.pyplot as plt
 from config import DEVICE, ModelConfig, TrainConfig, TokenizerConfig, PathConfig
 from model import Transformer, count_parameters
 from tokenizer import TranslationTokenizer
-from dataset import create_dataloaders, prepare_tokenizer_data
+from dataset import create_dataloaders
 
 
 class LabelSmoothingLoss(nn.Module):
-    """标签平滑损失"""
-    
-    def __init__(self, vocab_size: int, padding_idx: int, smoothing: float = 0.1):
+    def __init__(self, vocab_size, pad_idx, smoothing=0.1):
         super().__init__()
         self.vocab_size = vocab_size
-        self.padding_idx = padding_idx
+        self.pad_idx = pad_idx
         self.smoothing = smoothing
         self.confidence = 1.0 - smoothing
-        self.criterion = nn.KLDivLoss(reduction='batchmean')
-    
+
     def forward(self, logits, target):
-        batch_size, seq_len, vocab_size = logits.size()
-        
-        log_probs = torch.log_softmax(logits, dim=-1).reshape(-1, vocab_size)
+        logits = logits.reshape(-1, self.vocab_size)
         target = target.reshape(-1)
-        
-        smooth_labels = torch.full_like(log_probs, self.smoothing / (vocab_size - 2))
-        smooth_labels.scatter_(1, target.unsqueeze(1), self.confidence)
-        smooth_labels[target == self.padding_idx] = 0
-        
-        return self.criterion(log_probs, smooth_labels)
+        log_probs = torch.log_softmax(logits, dim=-1)
+        smooth = torch.full_like(log_probs, self.smoothing / (self.vocab_size - 2))
+        smooth.scatter_(1, target.unsqueeze(1), self.confidence)
+        smooth[target == self.pad_idx] = 0
+        return -(smooth * log_probs).sum(dim=-1).mean()
 
 
 class WarmupScheduler:
-    """学习率预热调度"""
-    
-    def __init__(self, optimizer, d_model: int = ModelConfig.d_model, 
-                 warmup_steps: int = TrainConfig.warmup_steps):
+    def __init__(self, optimizer, d_model=ModelConfig.d_model, warmup=TrainConfig.warmup_steps):
         self.optimizer = optimizer
         self.d_model = d_model
-        self.warmup_steps = warmup_steps
-        self._step = 0
-    
+        self.warmup = warmup
+        self.step_num = 0
+
     def step(self):
-        self._step += 1
-        lr = self._get_lr()
-        for param_group in self.optimizer.param_groups:
-            param_group['lr'] = lr
-    
-    def _get_lr(self):
-        step = max(self._step, 1)
-        return self.d_model ** (-0.5) * min(step ** (-0.5), step * self.warmup_steps ** (-1.5))
-    
-    @property
-    def current_lr(self):
-        return self._get_lr()
+        self.step_num += 1
+        lr = self.d_model ** (-0.5) * min(self.step_num ** (-0.5), self.step_num * self.warmup ** (-1.5))
+        for g in self.optimizer.param_groups:
+            g['lr'] = lr
+        return lr
 
 
-class TrainingLogger:
-    """训练日志记录与可视化"""
-    
+class TrainingVisualizer:
     def __init__(self, log_dir="logs"):
         os.makedirs(log_dir, exist_ok=True)
         self.log_dir = log_dir
-        self.history = {
-            "train_loss": [], "val_loss": [],
-            "train_ppl": [], "val_ppl": [],
-            "lr": [], "time": []
-        }
-    
+        self.history = {"train_loss": [], "val_loss": [], "train_ppl": [], "val_ppl": [], "lr": [], "time": []}
+        plt.style.use('dark_background')
+        plt.ion()
+        self.fig, self.axes = plt.subplots(2, 2, figsize=(14, 10))
+        self.fig.suptitle('Transformer Training Monitor', fontsize=16, fontweight='bold', color='#00d4ff')
+        self._setup_axes()
+
+    def _setup_axes(self):
+        colors = {'bg': '#1a1a2e', 'grid': '#333355', 'train': '#00d4ff', 'val': '#ff6b6b', 'lr': '#4ade80'}
+        for ax in self.axes.flat:
+            ax.set_facecolor(colors['bg'])
+            ax.grid(True, alpha=0.3, color=colors['grid'])
+            ax.tick_params(colors='white')
+            for spine in ax.spines.values():
+                spine.set_color(colors['grid'])
+        self.fig.patch.set_facecolor('#0f0f1a')
+
     def log(self, epoch, train_loss, val_loss, lr, elapsed):
         self.history["train_loss"].append(train_loss)
         self.history["val_loss"].append(val_loss)
-        self.history["train_ppl"].append(math.exp(min(train_loss, 100)))
-        self.history["val_ppl"].append(math.exp(min(val_loss, 100)))
+        self.history["train_ppl"].append(math.exp(min(train_loss, 20)))
+        self.history["val_ppl"].append(math.exp(min(val_loss, 20)))
         self.history["lr"].append(lr)
         self.history["time"].append(elapsed)
-        self.save()
-    
-    def save(self):
+        self._save()
+        self._update_plot()
+
+    def _save(self):
         with open(f"{self.log_dir}/training_log.json", "w") as f:
             json.dump(self.history, f, indent=2)
-    
-    def plot(self):
+
+    def _update_plot(self):
         epochs = range(1, len(self.history["train_loss"]) + 1)
+        colors = {'train': '#00d4ff', 'val': '#ff6b6b', 'lr': '#4ade80', 'time': '#fbbf24'}
         
-        fig, axes = plt.subplots(2, 2, figsize=(12, 10))
-        
-        # Loss 曲线
-        axes[0, 0].plot(epochs, self.history["train_loss"], 'b-', label='Train')
-        axes[0, 0].plot(epochs, self.history["val_loss"], 'r-', label='Val')
-        axes[0, 0].set_xlabel('Epoch')
-        axes[0, 0].set_ylabel('Loss')
-        axes[0, 0].set_title('Training & Validation Loss')
-        axes[0, 0].legend()
-        axes[0, 0].grid(True)
-        
-        # PPL 曲线
-        axes[0, 1].plot(epochs, self.history["train_ppl"], 'b-', label='Train')
-        axes[0, 1].plot(epochs, self.history["val_ppl"], 'r-', label='Val')
-        axes[0, 1].set_xlabel('Epoch')
-        axes[0, 1].set_ylabel('Perplexity')
-        axes[0, 1].set_title('Training & Validation Perplexity')
-        axes[0, 1].legend()
-        axes[0, 1].grid(True)
-        
-        # 学习率曲线
-        axes[1, 0].plot(epochs, self.history["lr"], 'g-')
-        axes[1, 0].set_xlabel('Epoch')
-        axes[1, 0].set_ylabel('Learning Rate')
-        axes[1, 0].set_title('Learning Rate Schedule')
-        axes[1, 0].grid(True)
-        
-        # 训练时间
-        axes[1, 1].bar(epochs, self.history["time"], color='orange')
-        axes[1, 1].set_xlabel('Epoch')
-        axes[1, 1].set_ylabel('Time (s)')
-        axes[1, 1].set_title('Training Time per Epoch')
-        axes[1, 1].grid(True)
-        
+        for ax in self.axes.flat:
+            ax.clear()
+            ax.set_facecolor('#1a1a2e')
+            ax.grid(True, alpha=0.3, color='#333355')
+
+        # Loss
+        self.axes[0, 0].plot(epochs, self.history["train_loss"], '-o', color=colors['train'], 
+                            label='Train', linewidth=2, markersize=4)
+        self.axes[0, 0].plot(epochs, self.history["val_loss"], '-s', color=colors['val'], 
+                            label='Val', linewidth=2, markersize=4)
+        self.axes[0, 0].fill_between(epochs, self.history["train_loss"], alpha=0.2, color=colors['train'])
+        self.axes[0, 0].set_xlabel('Epoch', color='white')
+        self.axes[0, 0].set_ylabel('Loss', color='white')
+        self.axes[0, 0].set_title('Loss Curve', fontsize=12, fontweight='bold', color='white')
+        self.axes[0, 0].legend(loc='upper right', framealpha=0.8)
+
+        # PPL
+        self.axes[0, 1].plot(epochs, self.history["train_ppl"], '-o', color=colors['train'], 
+                            label='Train', linewidth=2, markersize=4)
+        self.axes[0, 1].plot(epochs, self.history["val_ppl"], '-s', color=colors['val'], 
+                            label='Val', linewidth=2, markersize=4)
+        self.axes[0, 1].set_yscale('log')
+        self.axes[0, 1].set_xlabel('Epoch', color='white')
+        self.axes[0, 1].set_ylabel('Perplexity (log)', color='white')
+        self.axes[0, 1].set_title('Perplexity Curve', fontsize=12, fontweight='bold', color='white')
+        self.axes[0, 1].legend(loc='upper right', framealpha=0.8)
+
+        # Learning Rate
+        self.axes[1, 0].plot(epochs, self.history["lr"], '-', color=colors['lr'], linewidth=2)
+        self.axes[1, 0].fill_between(epochs, self.history["lr"], alpha=0.3, color=colors['lr'])
+        self.axes[1, 0].set_xlabel('Epoch', color='white')
+        self.axes[1, 0].set_ylabel('Learning Rate', color='white')
+        self.axes[1, 0].set_title('Learning Rate Schedule', fontsize=12, fontweight='bold', color='white')
+        self.axes[1, 0].ticklabel_format(style='scientific', axis='y', scilimits=(0, 0))
+
+        # Time
+        self.axes[1, 1].bar(epochs, self.history["time"], color=colors['time'], alpha=0.8, edgecolor='white')
+        self.axes[1, 1].set_xlabel('Epoch', color='white')
+        self.axes[1, 1].set_ylabel('Time (s)', color='white')
+        self.axes[1, 1].set_title('Time per Epoch', fontsize=12, fontweight='bold', color='white')
+        avg_time = sum(self.history["time"]) / len(self.history["time"])
+        self.axes[1, 1].axhline(y=avg_time, color='white', linestyle='--', alpha=0.5, label=f'Avg: {avg_time:.1f}s')
+        self.axes[1, 1].legend(loc='upper right', framealpha=0.8)
+
         plt.tight_layout()
-        plt.savefig(f"{self.log_dir}/training_curves.png", dpi=150)
+        self.fig.savefig(f"{self.log_dir}/training_curves.png", dpi=150, facecolor='#0f0f1a', edgecolor='none')
+        plt.pause(0.1)
+
+    def finalize(self):
+        plt.ioff()
+        plt.savefig(f"{self.log_dir}/training_curves.png", dpi=200, facecolor='#0f0f1a', edgecolor='none')
         plt.close()
-        print(f"训练曲线已保存: {self.log_dir}/training_curves.png")
 
 
-def train_epoch(model, dataloader, optimizer, scheduler, criterion, device):
+def train_epoch(model, loader, optimizer, scheduler, criterion, device):
     model.train()
-    total_loss = 0
-    
-    for src, tgt in tqdm(dataloader, desc="Training", leave=False):
+    total_loss, lr = 0, 0
+    pbar = tqdm(loader, desc="Train", leave=False, ncols=100)
+    for src, tgt in pbar:
         src, tgt = src.to(device), tgt.to(device)
-        tgt_input, tgt_output = tgt[:, :-1], tgt[:, 1:]
-        
         optimizer.zero_grad()
-        logits = model(src, tgt_input)
-        loss = criterion(logits, tgt_output)
+        loss = criterion(model(src, tgt[:, :-1]), tgt[:, 1:])
         loss.backward()
-        
         torch.nn.utils.clip_grad_norm_(model.parameters(), TrainConfig.clip_grad)
         optimizer.step()
-        scheduler.step()
-        
+        lr = scheduler.step()
         total_loss += loss.item()
-    
-    return total_loss / len(dataloader)
+        pbar.set_postfix(loss=f"{loss.item():.4f}", lr=f"{lr:.2e}")
+    return total_loss / len(loader), lr
 
 
-def evaluate(model, dataloader, criterion, device):
+@torch.no_grad()
+def evaluate(model, loader, criterion, device):
     model.eval()
     total_loss = 0
-    
-    with torch.no_grad():
-        for src, tgt in tqdm(dataloader, desc="Evaluating", leave=False):
-            src, tgt = src.to(device), tgt.to(device)
-            logits = model(src, tgt[:, :-1])
-            loss = criterion(logits, tgt[:, 1:])
-            total_loss += loss.item()
-    
-    return total_loss / len(dataloader)
+    for src, tgt in tqdm(loader, desc="Eval", leave=False, ncols=100):
+        src, tgt = src.to(device), tgt.to(device)
+        total_loss += criterion(model(src, tgt[:, :-1]), tgt[:, 1:]).item()
+    return total_loss / len(loader)
 
 
 def save_checkpoint(model, optimizer, epoch, loss, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    torch.save({
-        'epoch': epoch, 'model_state_dict': model.state_dict(),
-        'optimizer_state_dict': optimizer.state_dict(), 'loss': loss
-    }, path)
-    print(f"保存模型: {path}")
+    torch.save({'epoch': epoch, 'model': model.state_dict(), 'optimizer': optimizer.state_dict(), 'loss': loss}, path)
 
 
 def train():
     print("=" * 60)
-    print("Transformer 机器翻译训练 - OPUS-100 en-zh")
+    print("  Transformer-base | OPUS-100 en-zh")
     print("=" * 60)
-    
-    # 准备数据
-    if not os.path.exists(PathConfig.train_src):
-        prepare_tokenizer_data()
-    
-    if not os.path.exists(PathConfig.src_tokenizer):
-        print("错误: 未找到分词器！请先运行: python tokenizer.py")
-        sys.exit(1)
-    
+
     tokenizer = TranslationTokenizer(PathConfig.src_tokenizer, PathConfig.tgt_tokenizer)
     train_loader, val_loader, _ = create_dataloaders(tokenizer)
-    
-    print(f"训练批次: {len(train_loader)}, 验证批次: {len(val_loader)}")
-    
-    # 创建模型
+    print(f"Train batches: {len(train_loader)} | Val batches: {len(val_loader)}")
+
     model = Transformer(tokenizer.src_vocab_size, tokenizer.tgt_vocab_size).to(DEVICE)
-    print(f"模型参数: {count_parameters(model):,}, 设备: {DEVICE}")
-    
-    # 训练组件
+    print(f"Parameters: {count_parameters(model):,} | Device: {DEVICE}")
+
     criterion = LabelSmoothingLoss(tokenizer.tgt_vocab_size, TokenizerConfig.PAD_ID, TrainConfig.label_smoothing)
-    optimizer = optim.Adam(model.parameters(), lr=TrainConfig.learning_rate, betas=(0.9, 0.98), eps=1e-9)
+    optimizer = optim.Adam(model.parameters(), lr=1e-7, betas=(0.9, 0.98), eps=1e-9)
     scheduler = WarmupScheduler(optimizer)
-    logger = TrainingLogger()
-    
-    # 训练循环
-    best_val_loss = float('inf')
-    
+    visualizer = TrainingVisualizer()
+
+    best_loss = float('inf')
     for epoch in range(1, TrainConfig.epochs + 1):
         start = time.time()
-        
-        train_loss = train_epoch(model, train_loader, optimizer, scheduler, criterion, DEVICE)
+        train_loss, lr = train_epoch(model, train_loader, optimizer, scheduler, criterion, DEVICE)
         val_loss = evaluate(model, val_loader, criterion, DEVICE)
-        
         elapsed = time.time() - start
-        
-        # 记录日志
-        logger.log(epoch, train_loss, val_loss, scheduler.current_lr, elapsed)
-        
-        print(f"Epoch {epoch:2d} | Train Loss: {train_loss:.4f} PPL: {math.exp(train_loss):.2f} | "
-              f"Val Loss: {val_loss:.4f} PPL: {math.exp(val_loss):.2f} | Time: {elapsed:.1f}s")
-        
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
+
+        visualizer.log(epoch, train_loss, val_loss, lr, elapsed)
+        print(f"Epoch {epoch:2d} | Train: {train_loss:.4f} (PPL {math.exp(train_loss):.2f}) | "
+              f"Val: {val_loss:.4f} (PPL {math.exp(val_loss):.2f}) | {elapsed:.1f}s")
+
+        if val_loss < best_loss:
+            best_loss = val_loss
             save_checkpoint(model, optimizer, epoch, val_loss, PathConfig.best_model)
-        
-        if epoch % TrainConfig.save_interval == 0:
-            save_checkpoint(model, optimizer, epoch, val_loss, f"{PathConfig.model_dir}epoch_{epoch}.pt")
-    
-    # 绘制训练曲线
-    logger.plot()
-    
-    print(f"\n训练完成！最佳验证损失: {best_val_loss:.4f}")
-    print(f"训练日志: logs/training_log.json")
-    print(f"训练曲线: logs/training_curves.png")
+            print(f"  -> Best model saved!")
+
+    visualizer.finalize()
+    print(f"\nTraining complete! Best val loss: {best_loss:.4f}")
 
 
 if __name__ == "__main__":

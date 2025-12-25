@@ -1,23 +1,5 @@
-# Transformer 机器翻译项目依赖
-
-# PyTorch - 深度学习框架
-# 请根据您的 CUDA 版本选择合适的安装命令
-# CPU 版本: pip install torch
-# GPU 版本: 访问 https://pytorch.org/get-started/locally/ 获取安装命令
 torch>=2.0.0
-
-# Hugging Face Datasets - 数据集加载
 datasets>=2.14.0
-
-# SentencePiece - 子词分词器
 sentencepiece>=0.1.99
-
-# tqdm - 进度条显示
 tqdm>=4.65.0
-
-# NumPy - 数值计算 (PyTorch 依赖)
-numpy>=1.24.0
-
-# Matplotlib - 可视化
 matplotlib>=3.7.0
-
